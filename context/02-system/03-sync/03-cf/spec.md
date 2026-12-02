@@ -46,7 +46,12 @@ arbitrates pushes and fans out live pull streams to subscribers
 - **Fan-out** (`push.ts`): accepted batches are re-chunked and emitted in
   admission order to two subscriber sets — hibernatable WebSockets (per-socket `pullRequestIds`
   attachments; hand-crafted RPC chunk frames) and DO-RPC subscriptions (a
-  durable KV registry fed by live pulls). A terminal WebSocket RPC `Exit`
+  durable KV registry fed by live pulls). A live WebSocket pull joins its
+  socket's `pullRequestIds` only once it has caught up with the log: under the
+  push semaphore, a read that finds no event after the last one the pull sent
+  adds its request ID before the next push is admitted. Each event so reaches
+  the pull once and in order, from the log read or from the fan-out, never
+  both (`pull.ts`). A terminal WebSocket RPC `Exit`
   removes its request ID from the attachment so later pushes target only active
   pulls; a connection-level RPC `Defect` clears all of the socket's request IDs
   because the client terminates every outstanding request. Each DO-RPC callback

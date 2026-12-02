@@ -1,5 +1,5 @@
 import { UnknownError } from '@livestore/common'
-import { WsContext } from '@livestore/common-cf'
+import { type CfTypes, WsContext } from '@livestore/common-cf'
 import { Effect, identity, Layer, Result, RpcServer, Schema, Stream } from '@livestore/utils/effect'
 
 import { SyncWsRpc } from '../../../common/ws-rpc-schema.ts'
@@ -26,11 +26,18 @@ export const makeRpcHandlers = ({
   observability,
 }: Omit<DoCtx.DoCtxInput, 'from'> & { observability: ReturnType<typeof makeObservability> }) =>
   SyncWsRpc.toLayer({
-    'SyncWsRpc.Pull': (req) =>
+    'SyncWsRpc.Pull': (req, { requestId }) =>
       Effect.gen(function* () {
         const spanOptions = yield* rpcSpanOptions
         const headers = yield* getForwardedHeaders
-        return makeEndingPullStream({ req, payload: req.payload, headers }).pipe(
+        const { ws } = yield* WsContext
+        return makeEndingPullStream({
+          req,
+          payload: req.payload,
+          headers,
+          // `push.ts` sends later events to the request ids in the socket's attachment, which survives hibernation.
+          ...(req.live === true ? { subscribe: () => addPullRequestId(ws, requestId) } : {}),
+        }).pipe(
           Stream.provide(DoCtx.layer({ doSelf, doOptions, from: { storeId: req.storeId } })),
           Stream.mapError((cause) =>
             cause._tag === 'UnknownError' || cause._tag === 'BackendIdMismatchError'
@@ -69,6 +76,13 @@ export const makeRpcHandlers = ({
         ),
       ).pipe(observability.effect),
   })
+
+const addPullRequestId = (ws: CfTypes.WebSocket, requestId: string | number) => {
+  const { pullRequestIds, ...rest } = Schema.decodeUnknownSync(WebSocketAttachmentSchema)(ws.deserializeAttachment())
+  ws.serializeAttachment(
+    Schema.encodeSync(WebSocketAttachmentSchema)({ ...rest, pullRequestIds: [...pullRequestIds, requestId] }),
+  )
+}
 
 /** Extracts forwarded headers from the WebSocket attachment */
 const getForwardedHeaders = Effect.gen(function* () {

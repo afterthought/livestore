@@ -1,0 +1,254 @@
+import { vi } from 'vitest'
+
+import type { CfTypes } from '@livestore/common-cf'
+import { Vitest } from '@livestore/utils-dev/node-vitest'
+import { Effect, Schema } from '@livestore/utils/effect'
+
+import type { MakeDurableObjectClassOptions } from '../shared.ts'
+import { WebSocketAttachmentSchema } from '../shared.ts'
+import { makeDurableObject } from './durable-object.ts'
+
+// The Durable Object base class only exists in the Workers runtime. The sync Durable Object needs nothing
+// from it beyond `ctx` and `env`.
+vi.mock('cloudflare:workers', () => ({
+  DurableObject: class {
+    ctx: unknown
+    env: unknown
+    constructor(ctx: unknown, env: unknown) {
+      this.ctx = ctx
+      this.env = env
+    }
+  },
+}))
+
+const nodeSqlite = 'node:sqlite'
+const { DatabaseSync }: { DatabaseSync: new (path: string) => SqliteDatabase } = await import(nodeSqlite)
+
+const storeId = 'store'
+const pullId = '1'
+
+Vitest.describe('sync-cf live WebSocket pull gets each event once, in order', () => {
+  Vitest.live('when a push lands while onPull awaits', () =>
+    Effect.gen(function* () {
+      const onPullStarted = Promise.withResolvers<void>()
+      const releasePull = Promise.withResolvers<void>()
+      const backend = makeBackend({
+        onPull: async () => {
+          onPullStarted.resolve()
+          await releasePull.promise
+        },
+      })
+      const puller = backend.connect()
+      const pusher = backend.connect()
+
+      yield* puller.send(livePull(pullId))
+      yield* Effect.promise(() => onPullStarted.promise)
+
+      yield* pusher.request(push('2', [1, 2, 3]))
+
+      const releasedAt = puller.messages.length
+      releasePull.resolve()
+      yield* puller.waitFor((message) => isChunkFor(pullId, message), releasedAt)
+
+      yield* pusher.request(push('3', [4]))
+      yield* puller.waitFor((message) => pulledSeqNums(pullId, [message]).includes(4))
+
+      Vitest.expect(pulledSeqNums(pullId, puller.messages)).toEqual([1, 2, 3, 4])
+    }),
+  )
+
+  Vitest.live('when a push lands between two pages of the log read', () =>
+    Effect.gen(function* () {
+      const backend = makeBackend({})
+      const puller = backend.connect()
+      const pusher = backend.connect()
+
+      // More events than one page of the log read (256 rows).
+      yield* pusher.request(push('2', range(1, 100)))
+      yield* pusher.request(push('3', range(101, 200)))
+      yield* pusher.request(push('4', range(201, 300)))
+
+      // Withholding the client's ack pauses the pull's stream after the last event of its first page.
+      const endOfFirstPage = (message: Message) => pulledSeqNums(pullId, [message]).includes(256)
+      puller.holdAcksFrom(endOfFirstPage)
+      yield* puller.send(livePull(pullId))
+      yield* puller.waitFor(endOfFirstPage)
+
+      yield* pusher.request(push('5', [301]))
+      puller.releaseAcks()
+
+      yield* pusher.request(push('6', [302]))
+      yield* puller.waitFor((message) => pulledSeqNums(pullId, [message]).includes(302))
+
+      Vitest.expect(pulledSeqNums(pullId, puller.messages)).toEqual(range(1, 302))
+    }),
+  )
+})
+
+/** The Effect RPC messages the Durable Object sends, as far as the test reads them. */
+type Message = {
+  readonly _tag: string
+  readonly requestId?: string
+  readonly values?: ReadonlyArray<{
+    readonly batch: ReadonlyArray<{ readonly eventEncoded: { readonly seqNum: number } }>
+  }>
+  readonly exit?: unknown
+}
+
+const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, index) => from + index)
+
+const event = (seqNum: number) => ({
+  name: 'v1.NoteWritten',
+  args: { seqNum },
+  seqNum,
+  parentSeqNum: seqNum - 1,
+  clientId: 'pusher',
+  sessionId: 'session',
+})
+
+const livePull = (id: string) => ({
+  _tag: 'Request',
+  id,
+  tag: 'SyncWsRpc.Pull',
+  payload: { storeId, live: true, cursor: { _tag: 'None' } },
+  headers: [],
+})
+
+const push = (id: string, seqNums: ReadonlyArray<number>) => ({
+  _tag: 'Request',
+  id,
+  tag: 'SyncWsRpc.Push',
+  payload: { storeId, batch: seqNums.map(event), backendId: { _tag: 'None' } },
+  headers: [],
+})
+
+const isChunkFor = (requestId: string, message: Message) => message._tag === 'Chunk' && message.requestId === requestId
+
+/** The sequence numbers a pull received, in the order its chunks arrived on the socket. */
+const pulledSeqNums = (requestId: string, messages: ReadonlyArray<Message>) =>
+  messages
+    .filter((message) => isChunkFor(requestId, message))
+    .flatMap((message) => message.values ?? [])
+    .flatMap((response) => response.batch.map((item) => item.eventEncoded.seqNum))
+
+/**
+ * Runs the production sync Durable Object in memory: its storage is an in-memory SQLite database, and each
+ * socket records what the Durable Object sends and answers every chunk with an ack, as the Effect RPC client does.
+ */
+const makeBackend = (options: MakeDurableObjectClassOptions) => {
+  const db = new DatabaseSync(':memory:')
+  const sockets: CfTypes.WebSocket[] = []
+  const kv = new Map<string, unknown>()
+
+  const exec = (sql: string, ...params: SqlParam[]) => {
+    const statement = db.prepare(sql)
+    const rows = /^\s*SELECT/i.test(sql) === true ? statement.all(...params) : (statement.run(...params), [])
+    return Object.assign(rows, { toArray: () => rows })
+  }
+
+  const ctx = {
+    storage: {
+      sql: { exec },
+      kv: {
+        get: (key: string) => kv.get(key),
+        put: (key: string, value: unknown) => kv.set(key, value),
+        delete: (key: string) => kv.delete(key),
+        list: ({ prefix }: { prefix: string }) => [...kv].filter(([key]) => key.startsWith(prefix)),
+      },
+      deleteAll: async () => undefined,
+    },
+    getWebSockets: () => sockets,
+    blockConcurrencyWhile: <T>(callback: () => Promise<T>) => callback(),
+  }
+
+  const SyncBackendDO = makeDurableObject(options)
+  // oxlint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- The test stubs the narrow Durable Object state the sync backend reaches.
+  const durableObject = new SyncBackendDO(ctx as unknown as CfTypes.DurableObjectState, {})
+
+  const connect = () => {
+    const messages: Message[] = []
+    const waiters = new Set<{ from: number; matches: (message: Message) => boolean; resolve: () => void }>()
+    let attachment: unknown = Schema.encodeSync(WebSocketAttachmentSchema)({ storeId, pullRequestIds: [] })
+    let holdFrom: ((message: Message) => boolean) | undefined
+    let heldAcks: string[] | undefined
+
+    const deliver = async (message: unknown) => {
+      await durableObject.webSocketMessage!(ws, JSON.stringify(message))
+    }
+    const ack = (requestId: string) => setTimeout(() => void deliver({ _tag: 'Ack', requestId }), 0)
+
+    const socket = {
+      serializeAttachment: (value: unknown) => {
+        attachment = value
+      },
+      deserializeAttachment: () => attachment,
+      close: () => undefined,
+      send: (data: string) => {
+        // oxlint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- Effect RPC writes JSON-encoded protocol messages.
+        const message = JSON.parse(data) as Message
+        messages.push(message)
+        for (const waiter of waiters) {
+          if (messages.indexOf(message) >= waiter.from && waiter.matches(message) === true) {
+            waiters.delete(waiter)
+            waiter.resolve()
+          }
+        }
+        if (message._tag === 'Chunk' && message.requestId !== undefined) {
+          if (holdFrom?.(message) === true) {
+            holdFrom = undefined
+            heldAcks = []
+          }
+          if (heldAcks === undefined) ack(message.requestId)
+          else heldAcks.push(message.requestId)
+        }
+      },
+    }
+    // oxlint-disable-next-line typescript-eslint(no-unsafe-type-assertion) -- The test stubs the narrow WebSocket API the RPC server and fan-out use.
+    const ws = socket as unknown as CfTypes.WebSocket
+    sockets.push(ws)
+
+    const waitFor = (matches: (message: Message) => boolean, from = 0) =>
+      Effect.promise(
+        () =>
+          new Promise<void>((resolve) => {
+            if (messages.slice(from).some(matches) === true) return resolve()
+            waiters.add({ from, matches, resolve })
+          }),
+      ).pipe(Effect.timeout('5 seconds'), Effect.orDie)
+
+    return {
+      messages,
+      waitFor,
+      send: (message: unknown) => Effect.promise(() => deliver(message)),
+      /** Sends a request and waits for its successful exit. */
+      request: (message: { id: string }) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() => deliver(message))
+          yield* waitFor((response) => response._tag === 'Exit' && response.requestId === message.id)
+          const exit = messages.find((response) => response._tag === 'Exit' && response.requestId === message.id)
+          Vitest.expect(exit?.exit).toMatchObject({ _tag: 'Success' })
+        }),
+      /** Withholds the acks of the first chunk that matches and of every chunk after it. */
+      holdAcksFrom: (matches: (message: Message) => boolean) => {
+        holdFrom = matches
+      },
+      releaseAcks: () => {
+        const held = heldAcks ?? []
+        heldAcks = undefined
+        for (const requestId of held) ack(requestId)
+      },
+    }
+  }
+
+  return { connect }
+}
+
+/** The part of Node's built-in SQLite that the test uses. This package's types are the Workers runtime's, not Node's. */
+type SqliteDatabase = {
+  prepare: (sql: string) => {
+    all: (...params: SqlParam[]) => unknown[]
+    run: (...params: SqlParam[]) => unknown
+  }
+}
+
+type SqlParam = string | number | null

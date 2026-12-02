@@ -98,20 +98,8 @@ export const makeDurableObject: MakeDurableObjectClass = (options) => {
           doSelf: this,
           rpcLayer: WebSocketRpcServerLive,
           webSocketMode: 'hibernate',
-          // See `pull.ts` for more details how `pull` Effect RPC requests streams are handled
-          // in combination with DO hibernation
-          onMessage: (request, ws) => {
-            if (request._tag === 'Request' && request.tag === 'SyncWsRpc.Pull') {
-              const attachment = ws.deserializeAttachment()
-              const { pullRequestIds, ...rest } = Schema.decodeUnknownSync(WebSocketAttachmentSchema)(attachment)
-              ws.serializeAttachment(
-                Schema.encodeSync(WebSocketAttachmentSchema)({
-                  ...rest,
-                  pullRequestIds: [...pullRequestIds, request.id],
-                }),
-              )
-            }
-          },
+          // A live pull lists its request id in the socket's attachment once it has caught up with the event log
+          // (see `pull.ts`), so that pushes reach it after DO hibernation as well.
           onRequestExit: (requestId, ws) => removePullRequestId(ws, requestId),
           onProtocolDefect: clearPullRequestIds,
         })
